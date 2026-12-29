@@ -44186,6 +44186,30 @@ void fillNonMPMList(uint8_t* mpm, uint8_t* nonMpm
 #endif
 }
 #endif
+#if DIMD_SOBEL_COUNTER
+bool      g_dimdCountOn   = false;
+long long g_dimdGradCount = 0;
+long long g_dimdCallCount = 0;
+bool      g_dimdCountSingle     = false;
+long long g_dimdGradCountSingle = 0;
+long long g_dimdCallCountSingle = 0;
+namespace
+{
+struct DimdCounterReport
+{
+  ~DimdCounterReport()
+  {
+    if (g_dimdCallCount > 0)
+    {
+      printf("\n[DIMD counter] luma DIMD calls: %lld, gradient evaluations: %lld, average per call: %.2f\n", g_dimdCallCount,
+             g_dimdGradCount, (double) g_dimdGradCount / (double) g_dimdCallCount);
+      printf("[DIMD counter split] single-line calls: %lld, gradient evaluations: %lld; adaptive calls: %lld, gradient evaluations: %lld\n",
+             g_dimdCallCountSingle, g_dimdGradCountSingle, g_dimdCallCount - g_dimdCallCountSingle, g_dimdGradCount - g_dimdGradCountSingle);
+    }
+  }
+} s_dimdCounterReport;
+}
+#endif
 #if JVET_AG0061_INTER_LFNST_NSPT
 int buildHistogram(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t uiWidth, int *piHistogram, int direction,
                    int bw, int bh
@@ -44195,9 +44219,16 @@ int buildHistogram(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t ui
 #if  JVET_AK0217_INTRA_MTSS
                   , const bool subsampling
 #endif 
+#if DIMD_HIST_SS_PARAM
+                  , const int ssStep
+#endif
 )
 {
-#if  JVET_AK0217_INTRA_MTSS
+#if DIMD_HIST_SS_PARAM
+  // ssStep > 1 only comes from luma DIMD single-line templates (width or height 1), so one step serves both directions
+  const int wStep = (ssStep > 1) ? ssStep : ((subsampling && ((uiHeight*uiWidth)>= MIN_MTSS_SIZE)) ? 2 : 1);
+  const int hStep = (ssStep > 1) ? ssStep : ((subsampling && ((uiHeight*uiWidth)>= MIN_MTSS_SIZE)) ? 2 : 1);
+#elif  JVET_AK0217_INTRA_MTSS
   const int wStep = (subsampling && ((uiHeight*uiWidth)>= MIN_MTSS_SIZE)) ? 2 : 1;
   const int hStep = (subsampling && ((uiHeight*uiWidth)>= MIN_MTSS_SIZE)) ? 2 : 1;
 #else
@@ -44249,6 +44280,10 @@ int buildHistogram(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t ui
                 - pRec[-iStride + 1];
 #endif
 
+      DIMD_COUNT_GRAD
+#if DIMD_SS_VERIFY
+      if (g_dimdSsRec) { g_dimdSsRec->push_back({ (int) x, (int) y, -1, 0 }); }
+#endif
       if (iDy == 0 && iDx == 0)
       {
         continue;
@@ -44316,10 +44351,175 @@ int buildHistogram(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t ui
       CHECK(iAngUneven < 0, "Wrong mode in DIMD histogram");
       CHECK(iAngUneven >= NUM_LUMA_MODE, "Wrong mode in DIMD histogram");
 
+#if DIMD_SS_VERIFY
+      if (g_dimdSsRec) { g_dimdSsRec->back().bin = iAngUneven; g_dimdSsRec->back().amp = iAmp; }
+#endif
       piHistogram[iAngUneven] += iAmp;
     }
   }
   return 0;
+}
+#endif
+#if DIMD_VAR_COMPARE
+int  g_dimdVar       = 0;
+bool g_dimdVarInside = false;
+void DimdVarOut::save(const CodingUnit &cu)
+{
+  blending = cu.dimdBlending; mode = cu.dimdMode;
+  for (int i = 0; i < DIMD_FUSION_NUM - 1; i++) { locDep[i] = cu.dimdLocDep[i]; blendMode[i] = cu.dimdBlendMode[i]; }
+  for (int i = 0; i < DIMD_FUSION_NUM; i++) relWeight[i] = cu.dimdRelWeight[i];
+  for (int i = 0; i < 2; i++) tr[i] = i < (int) cu.candModeListForTransform.size() ? cu.candModeListForTransform[i] : -1;
+  for (int i = 0; i < EXCLUDING_MODE_NUM; i++) excl[i] = cu.excludingMode[i];
+}
+void DimdVarOut::restore(CodingUnit &cu) const
+{
+  cu.dimdBlending = blending; cu.dimdMode = mode;
+  for (int i = 0; i < DIMD_FUSION_NUM - 1; i++) { cu.dimdLocDep[i] = locDep[i]; cu.dimdBlendMode[i] = blendMode[i]; }
+  for (int i = 0; i < DIMD_FUSION_NUM; i++) cu.dimdRelWeight[i] = relWeight[i];
+  for (int i = 0; i < 2; i++) if (i < (int) cu.candModeListForTransform.size()) cu.candModeListForTransform[i] = tr[i];
+  for (int i = 0; i < EXCLUDING_MODE_NUM; i++) cu.excludingMode[i] = excl[i];
+}
+namespace
+{
+struct DimdVarStats
+{
+  long long calls = 0, exclCalls = 0;
+  long long mode[4] = {}, blend[4] = {}, fusion[4] = {}, tr[4] = {}, excl[4] = {}, pred[4] = {}, any[4] = {};
+  ~DimdVarStats()
+  {
+    if (calls == 0) return;
+    const char *name[4] = { "stock", "B1", "C1", "D1" };
+    printf("\n[DIMD var compare] single-line calls: %lld (MDIP exclusion active in %lld)\n", calls, exclCalls);
+    for (int v = 1; v < 4; v++)
+    {
+      printf("[DIMD var compare] %s vs stock: main mode %lld (%.2f%%), blending on/off %lld (%.2f%%), blend modes/weights/loc-dep %lld (%.2f%%), "
+             "intra prediction (any of these) %lld (%.2f%%), transform cand %lld (%.2f%%), MDIP exclusion %lld (%.2f%%), any output %lld (%.2f%%)\n",
+             name[v], mode[v], 100.0 * mode[v] / calls, blend[v], 100.0 * blend[v] / calls, fusion[v], 100.0 * fusion[v] / calls,
+             pred[v], 100.0 * pred[v] / calls, tr[v], 100.0 * tr[v] / calls, excl[v], 100.0 * excl[v] / calls, any[v], 100.0 * any[v] / calls);
+    }
+  }
+} s_dimdVarStats;
+}
+void dimdVarCompare(const DimdVarOut *out, bool exclActive)
+{
+  s_dimdVarStats.calls++; s_dimdVarStats.exclCalls += exclActive;
+  const DimdVarOut &r = out[0];
+  for (int v = 1; v < 4; v++)
+  {
+    const DimdVarOut &o = out[v];
+    const bool m = o.mode != r.mode, b = o.blending != r.blending;
+    bool f = false;
+    for (int i = 0; i < DIMD_FUSION_NUM - 1; i++) f |= o.locDep[i] != r.locDep[i];
+    if (o.blending || r.blending)
+    {
+      for (int i = 0; i < DIMD_FUSION_NUM - 1; i++) f |= o.blendMode[i] != r.blendMode[i];
+      for (int i = 0; i < DIMD_FUSION_NUM; i++) f |= o.relWeight[i] != r.relWeight[i];
+    }
+    const bool t = o.tr[0] != r.tr[0] || o.tr[1] != r.tr[1];
+    bool e = false;
+    for (int i = 0; exclActive && i < EXCLUDING_MODE_NUM; i++) e |= o.excl[i] != r.excl[i];
+    s_dimdVarStats.mode[v] += m; s_dimdVarStats.blend[v] += b; s_dimdVarStats.fusion[v] += f; s_dimdVarStats.pred[v] += (m || b || f);
+    s_dimdVarStats.tr[v] += t; s_dimdVarStats.excl[v] += e; s_dimdVarStats.any[v] += (m || b || f || t || e);
+  }
+}
+#endif
+#if DIMD_SS_VERIFY
+std::vector<DimdSsSample>* g_dimdSsRec = nullptr;
+namespace
+{
+struct DimdSsStats
+{
+  long long lines = 0, linesBad = 0, posRef = 0, posSs = 0, calls = 0;
+  long long mode0Diff = 0, mode1Diff = 0, blendDiff = 0, zeroBinDiff = 0;
+  ~DimdSsStats()
+  {
+    if (lines == 0) return;
+    printf("\n[DIMD SS verify] single-line templates checked: %lld, mismatching: %lld; gradient positions stock %lld, step-%d %lld (%.4f)\n",
+           lines, linesBad, posRef, DIMD_SS_STEP_ALONG, posSs, (double) posSs / (double) posRef);
+    printf("[DIMD SS verify] single-line calls: %lld; differs from stock: mode[0] %lld (%.2f%%), mode[1] %lld (%.2f%%), blending on/off %lld (%.2f%%), zero-bin pattern (MDIP exclusion input) %lld (%.2f%%)\n",
+           calls, mode0Diff, 100.0 * mode0Diff / calls, mode1Diff, 100.0 * mode1Diff / calls, blendDiff, 100.0 * blendDiff / calls,
+           zeroBinDiff, 100.0 * zeroBinDiff / calls);
+  }
+} s_dimdSsStats;
+
+void dimdTopModes(const int *hist, int numPred, int *amp, int *mode)   // same ordering rule as deriveDimdMode
+{
+  for (int j = 0; j < DIMD_FUSION_NUM - 1; j++) { amp[j] = 0; mode[j] = 0; }
+  for (int i = 0; i < NUM_LUMA_MODE; i++)
+  {
+    for (int j = 0; j < numPred - 1; j++)
+    {
+      if (hist[i] > amp[j])
+      {
+        for (int k = numPred - 2; k > j; k--) { amp[k] = amp[k - 1]; mode[k] = mode[k - 1]; }
+        amp[j] = hist[i]; mode[j] = i;
+        break;
+      }
+    }
+  }
+}
+}
+
+void dimdSsVerifyLine(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t uiWidth, int *histOut, int *histSsOut,
+                      int direction, int bw, int bh, int filterSizeIdx)
+{
+  CHECK(uiHeight != 1 && uiWidth != 1, "single-line template expected");
+  std::vector<DimdSsSample> rec, recSs;
+  int hRef[NUM_LUMA_MODE] = { 0 }, hSs[NUM_LUMA_MODE] = { 0 }, hExp[NUM_LUMA_MODE] = { 0 };
+  g_dimdSsRec = &rec;
+  buildHistogram(pReco, iStride, uiHeight, uiWidth, hRef, direction, bw, bh, filterSizeIdx, false, 1);
+  g_dimdSsRec = &recSs;
+  buildHistogram(pReco, iStride, uiHeight, uiWidth, hSs, direction, bw, bh, filterSizeIdx, false, DIMD_SS_STEP_ALONG);
+  g_dimdSsRec = nullptr;
+
+  // expected: stock positions whose index along the template is a multiple of the step, with stock bin and amplitude
+  std::vector<DimdSsSample> exp;
+  for (const auto &r: rec)
+  {
+    const int along = (uiWidth == 1) ? r.y : r.x;
+    const int across = (uiWidth == 1) ? r.x : r.y;
+    CHECK(across != 0, "single-line template has one line");
+    if (along % DIMD_SS_STEP_ALONG == 0)
+    {
+      exp.push_back(r);
+      if (r.bin >= 0) hExp[r.bin] += r.amp;
+    }
+  }
+  bool ok = exp.size() == recSs.size();
+  for (size_t i = 0; ok && i < exp.size(); i++)
+  {
+    ok = exp[i].x == recSs[i].x && exp[i].y == recSs[i].y && exp[i].bin == recSs[i].bin && exp[i].amp == recSs[i].amp;
+  }
+  for (int i = 0; ok && i < NUM_LUMA_MODE; i++) ok = hExp[i] == hSs[i];
+  // stock full-line run must evaluate every position 0..len-1 once
+  const uint32_t len = std::max(uiHeight, uiWidth);
+  ok = ok && rec.size() == len && recSs.size() == (len + DIMD_SS_STEP_ALONG - 1) / DIMD_SS_STEP_ALONG;
+  s_dimdSsStats.lines++;
+  s_dimdSsStats.posRef += rec.size();
+  s_dimdSsStats.posSs += recSs.size();
+  if (!ok)
+  {
+    if (s_dimdSsStats.linesBad < 10)
+      printf("[DIMD SS verify] MISMATCH dir %d len %u stock %zu step %zu expected %zu\n", direction, len, rec.size(), recSs.size(), exp.size());
+    s_dimdSsStats.linesBad++;
+  }
+  for (int i = 0; i < NUM_LUMA_MODE; i++) { histOut[i] += hRef[i]; histSsOut[i] += hSs[i]; }
+}
+
+void dimdSsVerifyCall(const int *hist, const int *histSs, int numPred)
+{
+  int a0[DIMD_FUSION_NUM - 1], m0[DIMD_FUSION_NUM - 1], a1[DIMD_FUSION_NUM - 1], m1[DIMD_FUSION_NUM - 1];
+  dimdTopModes(hist, numPred, a0, m0);
+  dimdTopModes(histSs, numPred, a1, m1);
+  const bool b0 = a0[1] > 0 && m0[1] > DC_IDX && m0[0] > DC_IDX;
+  const bool b1 = a1[1] > 0 && m1[1] > DC_IDX && m1[0] > DC_IDX;
+  bool zeroDiff = false;
+  for (int i = 2; i < NUM_LUMA_MODE; i++) zeroDiff |= ((hist[i] == 0) != (histSs[i] == 0));
+  s_dimdSsStats.calls++;
+  s_dimdSsStats.mode0Diff += (m0[0] != m1[0]);
+  s_dimdSsStats.mode1Diff += (m0[1] != m1[1]);
+  s_dimdSsStats.blendDiff += (b0 != b1);
+  s_dimdSsStats.zeroBinDiff += zeroDiff;
 }
 #endif
 
@@ -44572,6 +44772,9 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
                 , const int filterSizeIdx
 #endif  
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+                , const int ssStepAlong, const int ssStepDepth
+#endif
 )
 {
   const int dimdLutSize = 64;
@@ -44602,7 +44805,11 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
   {
     const int maxTemplate= (cuWidth <= 8 ? (MAX_DIMD_TEMPLATE_SIZE_SMALL - sides) :( MAX_DIMD_TEMPLATE_SIZE - sides));
     const int maxX= std::min((int)(uiWidth - sides), maxTemplate);
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+    for (int x = 0; x < maxX; x += ssStepDepth)
+#else
     for (int x = 0; x < maxX; x++)
+#endif
     {
       weight = weightTable[x];
       int currX = uiWidth - 1 - x - sideOffset;
@@ -44623,6 +44830,12 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
       }
       for (int currY = minY; currY < maxY; currY++)
       {
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+        if (ssStepAlong > 1 && (currY % ssStepAlong) != 0)
+        {
+          continue; // keep rows on a grid anchored at the block's top row
+        }
+#endif
         const Pel *pRec = pReco + currY * iStride + currX;
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
         if (filterSizeIdx == 1)
@@ -44638,6 +44851,7 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
         }
 #endif
+        DIMD_COUNT_GRAD
         if (iDy == 0 && iDx == 0)
         {
           continue;
@@ -44697,6 +44911,7 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
           }
 #endif
+          DIMD_COUNT_GRAD
           otherRegion = region;
           int iAngUnevenWeight = -1;
           if (iDx != 0 && iDy != 0)
@@ -44746,7 +44961,11 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
   {
     const int maxTemplate= (cuHeight <= 8 ? (MAX_DIMD_TEMPLATE_SIZE_SMALL - sides) :( MAX_DIMD_TEMPLATE_SIZE - sides));
     const int maxY= std::min((int)(uiHeight - sides), maxTemplate);
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+    for (int y = 0; y < maxY; y += ssStepDepth)
+#else
     for (int y = 0; y < maxY; y++)
+#endif
     {
       weight = weightTable[y];
       int currY = uiHeight - 1 - y - sideOffset;
@@ -44767,6 +44986,12 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
       }
       for (int currX = minX; currX < maxX; currX++)
       {
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+        if (ssStepAlong > 1 && (currX % ssStepAlong) != 0)
+        {
+          continue; // keep columns on a grid anchored at the block's left column
+        }
+#endif
         const Pel *pRec = pReco + currY * iStride + currX;
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
         if (filterSizeIdx == 1)
@@ -44782,6 +45007,7 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
         }
 #endif
+        DIMD_COUNT_GRAD
         if (iDy == 0 && iDx == 0)
         {
           continue;
@@ -44842,6 +45068,7 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
           }
 #endif
+          DIMD_COUNT_GRAD
           otherRegion = region;
           int iAngUnevenWeight = -1;
           if (iDx != 0 && iDy != 0)

@@ -15,3 +15,7 @@ deploy
 *.pyc
 /out/
 /doc/_minted-software-manual/
+
+# local experiment builds/binaries (dimd-ss)
+/build_*/
+/bins/

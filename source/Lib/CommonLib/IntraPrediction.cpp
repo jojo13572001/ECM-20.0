@@ -19294,6 +19294,13 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
   {
     return;
   }
+#if DIMD_SOBEL_COUNTER
+  struct DimdCountGuard
+  {
+    DimdCountGuard()  { g_dimdCountOn = true; g_dimdCallCount++; }
+    ~DimdCountGuard() { g_dimdCountOn = false; g_dimdCountSingle = false; }
+  } dimdCountGuard;
+#endif
 #if JVET_AJ0267_ADAPTIVE_HOG
   bool useAdaptive = ((cu.cs->slice->getSliceType() != I_SLICE) || (cu.lwidth() * cu.lheight()) >= 128) ? true : false;
   if (useAdaptive)
@@ -19304,6 +19311,43 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
     deriveDimdModeAdaptive(recoBuf, area, cu);
 #endif
     return;
+  }
+#endif
+#if DIMD_SOBEL_COUNTER
+  g_dimdCountSingle = true;   // reset by dimdCountGuard
+  g_dimdCallCountSingle++;
+#endif
+#if DIMD_VAR_COMPARE
+  if (!g_dimdVarInside)
+  {
+#if DIMD_SOBEL_COUNTER
+    const long long cnt[4] = { g_dimdGradCount, g_dimdCallCount, g_dimdGradCountSingle, g_dimdCallCountSingle };
+#endif
+    DimdVarOut orig, out[4];
+    orig.save(cu);
+    g_dimdVarInside = true;
+    for (int v = 0; v < 4; v++)
+    {
+      g_dimdVar = v;
+#if JVET_AK0059_MDIP
+      deriveDimdMode(recoBuf, area, cu, useExcludingMode);
+#else
+      deriveDimdMode(recoBuf, area, cu);
+#endif
+      out[v].save(cu);
+      orig.restore(cu);
+    }
+    g_dimdVar = 0;
+    g_dimdVarInside = false;
+#if DIMD_SOBEL_COUNTER
+    g_dimdGradCount = cnt[0]; g_dimdCallCount = cnt[1]; g_dimdGradCountSingle = cnt[2]; g_dimdCallCountSingle = cnt[3];
+    g_dimdCountOn = true; g_dimdCountSingle = true;
+#endif
+#if JVET_AK0059_MDIP
+    dimdVarCompare(out, useExcludingMode && !CU::allowMdip(cu) && cu.cs->sps->getUseMdip());
+#else
+    dimdVarCompare(out, false);
+#endif
   }
 #endif
 
@@ -19359,9 +19403,19 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
   int histogramTopLeft[NUM_LUMA_MODE] = { 0 };
 #endif
   int histogram[NUM_LUMA_MODE] = { 0 };
+#if DIMD_SS_VERIFY
+  int histogramLeftSs[NUM_LUMA_MODE] = { 0 };
+  int histogramTopSs[NUM_LUMA_MODE]  = { 0 };
+#endif
 
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_FORCE_2X2_LUMA_SINGLE
+  const int edgeOperatorSizeIdx = 1; // experiments C, D, C1: 2x2 for all single-line luma DIMD block sizes
+#elif DIMD_VAR_COMPARE
+  const int edgeOperatorSizeIdx = (g_dimdVar == 2 || g_dimdVar == 3) ? 1 : static_cast<int>(use2x2EdgeOperator(area));
+#else
   const int edgeOperatorSizeIdx = static_cast<int>(use2x2EdgeOperator(area));
+#endif
   const int recoLineOffset      = edgeOperatorSizeIdx == 1 ? 0 : 1;
 #endif 
 
@@ -19383,7 +19437,15 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
 #endif 
 #if JVET_AC0098_LOC_DEP_DIMD
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_SS_VERIFY
+    dimdSsVerifyLine(pRecoLeft, iStride, uiHeightLeft, 1, histogramLeft, histogramLeftSs, 1, uiWidth, uiHeight, edgeOperatorSizeIdx);
+#elif DIMD_TMPL_SUBSAMPLE
+    buildHistogram(pRecoLeft, iStride, uiHeightLeft, 1, histogramLeft, 1, uiWidth, uiHeight, edgeOperatorSizeIdx, false, DIMD_SS_STEP_ALONG);
+#elif DIMD_VAR_COMPARE
+    buildHistogram(pRecoLeft, iStride, uiHeightLeft, 1, histogramLeft, 1, uiWidth, uiHeight, edgeOperatorSizeIdx, false, (g_dimdVar == 1 || g_dimdVar == 3) ? 2 : 1);
+#else
     buildHistogram(pRecoLeft, iStride, uiHeightLeft, 1, histogramLeft, 1, uiWidth, uiHeight, edgeOperatorSizeIdx);
+#endif
 #else 
     buildHistogram(pRecoLeft, iStride, uiHeightLeft, 1, histogramLeft, 1, uiWidth, uiHeight);
 #endif 
@@ -19410,7 +19472,15 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
 #endif 
 #if JVET_AC0098_LOC_DEP_DIMD
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_SS_VERIFY
+    dimdSsVerifyLine(pRecoAbove, iStride, 1, uiWidthAbove, histogramTop, histogramTopSs, 2, uiWidth, uiHeight, edgeOperatorSizeIdx);
+#elif DIMD_TMPL_SUBSAMPLE
+    buildHistogram(pRecoAbove, iStride, 1, uiWidthAbove, histogramTop, 2, uiWidth, uiHeight, edgeOperatorSizeIdx, false, DIMD_SS_STEP_ALONG);
+#elif DIMD_VAR_COMPARE
+    buildHistogram(pRecoAbove, iStride, 1, uiWidthAbove, histogramTop, 2, uiWidth, uiHeight, edgeOperatorSizeIdx, false, (g_dimdVar == 1 || g_dimdVar == 3) ? 2 : 1);
+#else
     buildHistogram(pRecoAbove, iStride, 1, uiWidthAbove, histogramTop, 2, uiWidth, uiHeight, edgeOperatorSizeIdx);
+#endif
 #else 
     buildHistogram(pRecoAbove, iStride, 1, uiWidthAbove, histogramTop, 2, uiWidth, uiHeight);
 #endif 
@@ -19447,6 +19517,16 @@ void IntraPrediction::deriveDimdMode(const CPelBuf &recoBuf, const CompArea &are
   for (int i = 0; i < NUM_LUMA_MODE; i++)
   {
     histogram[i] = histogramTop[i] + histogramLeft[i] + histogramTopLeft[i];
+  }
+#endif
+#if DIMD_SS_VERIFY
+  {
+    int histogramSs[NUM_LUMA_MODE];
+    for (int i = 0; i < NUM_LUMA_MODE; i++)
+    {
+      histogramSs[i] = histogramTopSs[i] + histogramLeftSs[i] + histogramTopLeft[i];
+    }
+    dimdSsVerifyCall(histogram, histogramSs, ((cu.lwidth() * cu.lheight()) >= 128) ? DIMD_FUSION_NUM : DIMD_FUSION_NUM_SMALL);
   }
 #endif
 #if JVET_AK0059_MDIP
@@ -19912,7 +19992,11 @@ void IntraPrediction::deriveDimdModeAdaptive(const CPelBuf &recoBuf, const CompA
   bool  neighborFlags[4 * MAX_NUM_PART_IDXS_IN_CTU_WIDTH + 1];
   memset(neighborFlags, 0, totalUnits);
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_FORCE_2X2_LUMA
+  const int edgeOperatorSizeIdx = 1; // experiments C, D: 2x2 for all luma DIMD block sizes
+#else
   const int edgeOperatorSizeIdx = static_cast<int>(use2x2EdgeOperator(area));
+#endif
 #endif 
 
   int numIntraAbove = isAboveAvailable(cu, chType, posLT, numAboveUnits, unitWidth, (neighborFlags + totalLeftUnits + 1));
@@ -19985,7 +20069,15 @@ void IntraPrediction::deriveDimdModeAdaptive(const CPelBuf &recoBuf, const CompA
     }
     const Pel *pRecoLeft = pReco - maxLeftTemplate;
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+    if (DIMD_SS_SCALE_MAX_AMP)
+    {
+      maxAmp = maxAmp / (DIMD_SS_STEP_ALONG * DIMD_SS_STEP_DEPTH);
+    }
+    buildHistogramAdaptive(pRecoLeft, iStride, maxHeightLeft, maxLeftTemplate, uiHeightLeftExt, histogramLeft, 1,  cu.lheight(),cu.lwidth(), templateSizeLeft, isExtraAvailable, maxAmp, edgeOperatorSizeIdx, DIMD_SS_STEP_ALONG, DIMD_SS_STEP_DEPTH);
+#else
     buildHistogramAdaptive(pRecoLeft, iStride, maxHeightLeft, maxLeftTemplate, uiHeightLeftExt, histogramLeft, 1,  cu.lheight(),cu.lwidth(), templateSizeLeft, isExtraAvailable, maxAmp, edgeOperatorSizeIdx);
+#endif
 #else
     buildHistogramAdaptive(pRecoLeft, iStride, maxHeightLeft, maxLeftTemplate, uiHeightLeftExt, histogramLeft, 1,  cu.lheight(),cu.lwidth(), templateSizeLeft, isExtraAvailable, maxAmp);
 #endif  
@@ -20021,7 +20113,15 @@ void IntraPrediction::deriveDimdModeAdaptive(const CPelBuf &recoBuf, const CompA
     }
     const Pel *pRecoAbove = pReco - iStride * (maxAboveTemplate);
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+    if (DIMD_SS_SCALE_MAX_AMP)
+    {
+      maxAmp = maxAmp / (DIMD_SS_STEP_ALONG * DIMD_SS_STEP_DEPTH);
+    }
+    buildHistogramAdaptive(pRecoAbove, iStride, maxAboveTemplate, maxWidthAbove ,uiWidthAboveExt, histogramTop, 2,  cu.lheight(),cu.lwidth(), templateSizeAbove, isExtraAvailable, maxAmp, edgeOperatorSizeIdx, DIMD_SS_STEP_ALONG, DIMD_SS_STEP_DEPTH);
+#else
     buildHistogramAdaptive(pRecoAbove, iStride, maxAboveTemplate, maxWidthAbove ,uiWidthAboveExt, histogramTop, 2,  cu.lheight(),cu.lwidth(), templateSizeAbove, isExtraAvailable, maxAmp, edgeOperatorSizeIdx);
+#endif
 #else
     buildHistogramAdaptive(pRecoAbove, iStride, maxAboveTemplate, maxWidthAbove ,uiWidthAboveExt, histogramTop, 2,  cu.lheight(),cu.lwidth(), templateSizeAbove, isExtraAvailable, maxAmp);
 #endif
@@ -20036,7 +20136,12 @@ void IntraPrediction::deriveDimdModeAdaptive(const CPelBuf &recoBuf, const CompA
   {
     const int offst = useLargerTmp ? 3 : 1;
     const Pel *pRecoAboveLeft = pReco - 1 - offst - iStride * (1 + offst);
+#if DIMD_FORCE_2X2_LUMA
+    // experiments C, D: the top-left patch is 3x3 in ECM-20.0 even for small blocks; use 2x2 at the same positions
+    buildHistogram(pRecoAboveLeft, iStride, (1 + offst), (1 + offst), histogramTopLeft, 3, uiWidth, uiHeight, 1);
+#else
     buildHistogram(pRecoAboveLeft, iStride, (1 + offst), (1 + offst), histogramTopLeft, 3, uiWidth, uiHeight);
+#endif
   }
   for (int i = 0; i < NUM_LUMA_MODE; i++)
   {

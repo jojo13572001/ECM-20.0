@@ -1984,6 +1984,9 @@ int buildHistogram(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t ui
 #if  JVET_AK0217_INTRA_MTSS
                   , const bool subsampling = 0
 #endif  
+#if DIMD_HIST_SS_PARAM
+                  , const int ssStep = 1 // DIMD template sub-sampling step along a single-line template
+#endif
 );
 #endif
 #if JVET_AJ0267_ADAPTIVE_HOG
@@ -1992,7 +1995,50 @@ void buildHistogramAdaptive(const Pel *pReco, int iStride, uint32_t uiHeight, ui
 #if JVET_AJ0203_DIMD_2X2_EDGE_OP
                   , const int filterSizeIdx = 0// 0 - default, 1 - small
 #endif  
+#if DIMD_TMPL_SUBSAMPLE_ADAPTIVE
+                  , const int ssStepAlong = 1, const int ssStepDepth = 1 // DIMD template sub-sampling steps
+#endif
 );
+#endif
+#if DIMD_SOBEL_COUNTER
+extern bool      g_dimdCountOn;    // true only inside IntraPrediction::deriveDimdMode (luma DIMD)
+extern long long g_dimdGradCount;  // gradient (edge operator) evaluations counted while g_dimdCountOn
+extern long long g_dimdCallCount;  // number of deriveDimdMode calls that reached the histogram step
+extern bool      g_dimdCountSingle;     // true only inside the single-line (non-adaptive) branch of deriveDimdMode
+extern long long g_dimdGradCountSingle; // gradient evaluations counted in the single-line branch
+extern long long g_dimdCallCountSingle; // deriveDimdMode calls that took the single-line branch
+#define DIMD_COUNT_GRAD if (g_dimdCountOn) { g_dimdGradCount++; if (g_dimdCountSingle) { g_dimdGradCountSingle++; } }
+#else
+#define DIMD_COUNT_GRAD
+#endif
+#if DIMD_VAR_COMPARE
+// DIMD output of one single-line luma DIMD call, for comparing variants on the same reconstructed samples
+struct DimdVarOut
+{
+  bool   blending;
+  int8_t mode;
+  int    locDep[DIMD_FUSION_NUM - 1];
+  int8_t blendMode[DIMD_FUSION_NUM - 1];
+  int8_t relWeight[DIMD_FUSION_NUM];
+  int    tr[2];
+  int    excl[EXCLUDING_MODE_NUM];
+  void save(const CodingUnit &cu);
+  void restore(CodingUnit &cu) const;
+};
+extern int  g_dimdVar;        // 0 stock, 1 B1 (step 2), 2 C1 (2x2), 3 D1 (2x2 + step 2): single-line path only
+extern bool g_dimdVarInside;  // true while the variants of one call are being run
+void dimdVarCompare(const DimdVarOut *out, bool exclActive);   // out[0] stock, out[1..3] B1, C1, D1
+#endif
+#if DIMD_SS_VERIFY
+struct DimdSsSample { int x, y, bin, amp; };      // one evaluated gradient position of buildHistogram (bin -1: zero gradient)
+extern std::vector<DimdSsSample>* g_dimdSsRec;   // when set, buildHistogram records every evaluated position
+// Runs a luma DIMD single-line template at stock step 1 and at DIMD_SS_STEP_ALONG, checks the subsampled result
+// equals the stock samples whose along-template index is a multiple of the step, adds the stock histogram to histOut
+// and the subsampled one to histSsOut.
+void dimdSsVerifyLine(const Pel *pReco, int iStride, uint32_t uiHeight, uint32_t uiWidth, int *histOut, int *histSsOut,
+                      int direction, int bw, int bh, int filterSizeIdx);
+// Compares the DIMD decisions of the stock and subsampled combined histograms of one single-line call.
+void dimdSsVerifyCall(const int *hist, const int *histSs, int numPred);
 #endif
 #if JVET_AJ0161_OBMC_EXT_WITH_INTRA_PRED
 void calcGradForOBMC(const PredictionUnit pu, const Pel* pReco, const int iStride, const int totalUnits, const int templateSize, const int blkSize, int* modeBuf, const int isAbove, const bool isExistFirst, const bool isExistLast);

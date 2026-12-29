@@ -1,0 +1,26 @@
+{
+  "seq_dir": "D:/JVET_CTC_yuv",
+  "out_dir": "D:/ecm_bench_out",
+
+  "anchor": {
+    "enc": "C:/Users/STE/Documents/git/ECM_anchor/bin/vs17/msvc-19.40/x86_64/release/EncoderApp.exe",
+    "dec": "C:/Users/STE/Documents/git/ECM_anchor/bin/vs17/msvc-19.40/x86_64/release/DecoderApp.exe",
+    "cfg_root": "C:/Users/STE/Documents/git/ECM_anchor/cfg",
+    "extra_args": []
+  },
+  "test": {
+    "enc": "C:/Users/STE/Documents/git/ECM_test/bin/vs17/msvc-19.40/x86_64/release/EncoderApp.exe",
+    "dec": "C:/Users/STE/Documents/git/ECM_test/bin/vs17/msvc-19.40/x86_64/release/DecoderApp.exe",
+    "cfg_root": "C:/Users/STE/Documents/git/ECM_test/cfg",
+    "extra_args": []
+  },
+
+  "qps": [22, 27, 32, 37],
+  "slots": 4,
+  "weights": {"A1": 4, "A2": 4, "B": 2, "TGM": 2, "C": 1, "D": 1, "E": 1, "F": 1},
+  "decode": true,
+  "low_priority": true,
+
+  "intra_period": {"20": 32, "24": 32, "30": 32, "50": 64, "60": 64},
+  "per_class": {}
+}

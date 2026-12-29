@@ -141,51 +141,25 @@
 #define JVET_AJ0267_ADAPTIVE_HOG                          1 // JVET-AJ0267: Adaptive HoG for DIMD
 #endif
 
-// ---- DIMD luma low-complexity experiments (2026-12-23). Luma DIMD only; chroma DIMD, MDIP, MTSS and transform
-// derivation are unchanged. Turn on at most one; all 0 = stock ECM-20.0 (experiment A, the anchor).
+// ---- DIMD luma low-complexity experiments. Only the single-line luma DIMD path (I slice, luma area < 128) changes;
+// adaptive HoG, chroma DIMD, MDIP, MTSS and transform derivation are stock ECM-20.0.
 // Stock ECM-20.0 picks the edge operator by CU size (2x2 for luma area <= 32, JVET-AJ0203) and uses step 1.
-// Each switch can also be set from the build command instead of editing this file.
-#ifndef DIMD_EXP_B_STEP2
-#define DIMD_EXP_B_STEP2                                  0 // B: keep ECM-20.0's own operator choice, template step 2
+// Turn on at most one; all 0 = stock ECM-20.0 (the anchor). Each switch can also be set from the build command.
+#ifndef DIMD_EXP_B_SINGLE_STEP2
+#define DIMD_EXP_B_SINGLE_STEP2                           0 // B: keep ECM-20.0's own operator choice, template step 2
 #endif
-#ifndef DIMD_EXP_C_2X2
-#define DIMD_EXP_C_2X2                                    0 // C: every luma DIMD 3x3 becomes 2x2 (2x2 stays 2x2), step 1
+#ifndef DIMD_EXP_C_SINGLE_2X2
+#define DIMD_EXP_C_SINGLE_2X2                             0 // C: 3x3 becomes 2x2 (2x2 stays 2x2), step 1
 #endif
-#ifndef DIMD_EXP_D_2X2_STEP2
-#define DIMD_EXP_D_2X2_STEP2                              0 // D: every luma DIMD 3x3 becomes 2x2, template step 2
+#ifndef DIMD_EXP_D_SINGLE_2X2_STEP2
+#define DIMD_EXP_D_SINGLE_2X2_STEP2                       0 // D: 3x3 becomes 2x2, template step 2
 #endif
-#ifndef DIMD_EXP_B1_SINGLE_STEP2
-#define DIMD_EXP_B1_SINGLE_STEP2                          0 // B1: as B, but only the single-line path (I slice, luma area < 128) uses step 2; adaptive HoG is stock ECM-20.0
+#if (DIMD_EXP_B_SINGLE_STEP2 + DIMD_EXP_C_SINGLE_2X2 + DIMD_EXP_D_SINGLE_2X2_STEP2) > 1
+#error "Turn on at most one DIMD experiment (B, C or D)"
 #endif
-#ifndef DIMD_EXP_C1_SINGLE_2X2
-#define DIMD_EXP_C1_SINGLE_2X2                            0 // C1: as C, but only the single-line path (I slice, luma area < 128) turns 3x3 into 2x2, step 1; adaptive HoG is stock ECM-20.0
-#endif
-#ifndef DIMD_EXP_D1_SINGLE_2X2_STEP2
-#define DIMD_EXP_D1_SINGLE_2X2_STEP2                      0 // D1: as D, but only the single-line path (I slice, luma area < 128) uses 2x2 and step 2; adaptive HoG is stock ECM-20.0
-#endif
-#if (DIMD_EXP_B_STEP2 + DIMD_EXP_C_2X2 + DIMD_EXP_D_2X2_STEP2 + DIMD_EXP_B1_SINGLE_STEP2 + DIMD_EXP_C1_SINGLE_2X2 + DIMD_EXP_D1_SINGLE_2X2_STEP2) > 1
-#error "Turn on at most one DIMD experiment (B, C, D, B1, C1 or D1)"
-#endif
-#define DIMD_FORCE_2X2_LUMA              (DIMD_EXP_C_2X2 || DIMD_EXP_D_2X2_STEP2)   // 2x2 everywhere in luma DIMD
-#define DIMD_FORCE_2X2_LUMA_SINGLE       (DIMD_FORCE_2X2_LUMA || DIMD_EXP_C1_SINGLE_2X2 || DIMD_EXP_D1_SINGLE_2X2_STEP2) // 2x2 in the single-line luma DIMD path
-#define DIMD_TMPL_SUBSAMPLE              (DIMD_EXP_B_STEP2 || DIMD_EXP_D_2X2_STEP2 || DIMD_EXP_B1_SINGLE_STEP2 || DIMD_EXP_D1_SINGLE_2X2_STEP2) // single-line templates: step 2
-#define DIMD_TMPL_SUBSAMPLE_ADAPTIVE     (DIMD_EXP_B_STEP2 || DIMD_EXP_D_2X2_STEP2) // adaptive-HoG templates: step 2 and early-stop threshold / 4
-#ifndef DIMD_SS_VERIFY
-#define DIMD_SS_VERIFY                                    0 // verification only (needs B1): single-line path runs stock step 1 AND step 2 on the same samples,
-                                                            // checks step 2 == stock restricted to every 2nd sample, prints statistics; stock result drives decoding
-#endif
-#if DIMD_SS_VERIFY && !DIMD_EXP_B1_SINGLE_STEP2
-#error "DIMD_SS_VERIFY needs DIMD_EXP_B1_SINGLE_STEP2"
-#endif
-#ifndef DIMD_VAR_COMPARE
-#define DIMD_VAR_COMPARE                                  0 // verification only (decoder, all experiments off): every single-line luma DIMD call also runs
-                                                            // B1, C1 and D1 on the same reconstructed samples and counts how often their DIMD output differs
-                                                            // from stock; stock result drives decoding
-#endif
-#if DIMD_VAR_COMPARE && (DIMD_EXP_B_STEP2 + DIMD_EXP_C_2X2 + DIMD_EXP_D_2X2_STEP2 + DIMD_EXP_B1_SINGLE_STEP2 + DIMD_EXP_C1_SINGLE_2X2 + DIMD_EXP_D1_SINGLE_2X2_STEP2 + DIMD_SS_VERIFY)
-#error "DIMD_VAR_COMPARE needs every DIMD experiment off"
-#endif
-#define DIMD_HIST_SS_PARAM               (DIMD_TMPL_SUBSAMPLE || DIMD_VAR_COMPARE) // buildHistogram takes a single-line step
+#define DIMD_FORCE_2X2_LUMA_SINGLE       (DIMD_EXP_C_SINGLE_2X2 || DIMD_EXP_D_SINGLE_2X2_STEP2)   // 2x2 in the single-line luma DIMD path
+#define DIMD_TMPL_SUBSAMPLE              (DIMD_EXP_B_SINGLE_STEP2 || DIMD_EXP_D_SINGLE_2X2_STEP2) // single-line templates: step 2
+#define DIMD_HIST_SS_PARAM               DIMD_TMPL_SUBSAMPLE // buildHistogram takes a single-line step
 #ifndef DIMD_SOBEL_COUNTER
 #define DIMD_SOBEL_COUNTER                                1 // print average gradient computations per luma DIMD call at program exit (all builds, anchor too)
 #endif

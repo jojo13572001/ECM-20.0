@@ -1,23 +1,88 @@
-"""AI 16 frames (input 0, 8, ..., 120; cfg TemporalSubsampleRatio 8): anchor, B1, C1, D1 encoded in ONE batch.
+"""AI 16 frames (input 0, 8, ..., 120; cfg TemporalSubsampleRatio 8): anchor, B, C, D encoded in ONE batch.
 Each build/QP is split into 4 segments of 4 coded frames (-fs 32k -f 32), run on a pool of workers; segments are summed
 (equal frame counts: kbps and PSNR averaged). The per-segment BD-rate spread shows the noise level.
 Usage: python run_ai_16f.py run [workers] | dectime [reps] | report
 Finished jobs (enc.log with Total Time, dec.log, MD5 checked later) are skipped on a rerun.
+Builds: ECM/bins/<anchor|B|C|D>/ (EncoderApp.exe, DecoderApp.exe); the defines are listed in tools/BUILD_VARIANTS.md.
 """
-import os, re, statistics, subprocess, sys, time, math
+import hashlib, os, re, statistics, subprocess, sys, time, math
 from concurrent.futures import ThreadPoolExecutor
-import run_ai as r1, run_ai_r4 as r4
 
-ECM, QPS = r1.ECM, r1.QPS
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "ai_16f")
-B = os.path.join(ECM, "bins")
-# anchor: same stock encoder as ai_2f; stock decoder from the current source (has the single-line/adaptive split)
-ENC = {"anchor": os.path.join(B, "r2_off"), "B1": os.path.join(B, "r3_B1"), "C1": os.path.join(B, "r4_C1"), "D1": os.path.join(B, "r4_D1")}
-DEC = {"anchor": os.path.join(B, "r4_off"), "B1": os.path.join(B, "r3_B1"), "C1": os.path.join(B, "r4_C1"), "D1": os.path.join(B, "r4_D1")}
-BUILDS = ["anchor", "B1", "C1", "D1"]
+ECM = r"C:\Users\STE\Documents\git\ECM"
+SEQ = r"C:\Users\STE\Videos\BasketballPass_416x240_50.yuv"
+CFG = [os.path.join(ECM, "cfg", "encoder_intra_ecm.cfg"),
+       os.path.join(ECM, "cfg", "per-sequence", "BasketballPass.cfg")]
+QPS = [22, 27, 32, 37]
+OUT = r"C:\Users\STE\Documents\git\ECM_bdrate_runs\ai_16f"   # outside the repo
+BUILDS = ["anchor", "B", "C", "D"]
+ENC = DEC = {b: os.path.join(ECM, "bins", b) for b in BUILDS}
 SEGS, SEG_IN = 4, 32          # 4 segments x 32 input frames -> 4 coded frames each
 def sdir(b, q, s): return os.path.join(OUT, b, f"QP{q}", f"seg{s}")
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---- BD-rate (piecewise cubic Hermite, Fritsch-Carlson / pchip, as in JVET CTC tools) ----
+def _pchip_slopes(x, y):
+    n = len(x)
+    h = [x[i + 1] - x[i] for i in range(n - 1)]
+    dl = [(y[i + 1] - y[i]) / h[i] for i in range(n - 1)]
+    m = [0.0] * n
+    for i in range(1, n - 1):
+        if dl[i - 1] * dl[i] > 0:
+            w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / dl[i - 1] + w2 / dl[i])
+    def end(h0, h1, d0, d1):
+        s = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if s * d0 <= 0:
+            return 0.0
+        if d0 * d1 <= 0 and abs(s) > abs(3 * d0):
+            return 3 * d0
+        return s
+    m[0] = end(h[0], h[1], dl[0], dl[1])
+    m[-1] = end(h[-1], h[-2], dl[-1], dl[-2])
+    return m
+
+
+def _pchip_integral(x, y, a, b):
+    order = sorted(range(len(x)), key=lambda i: x[i])
+    x = [x[i] for i in order]; y = [y[i] for i in order]
+    m = _pchip_slopes(x, y)
+    total = 0.0
+    for i in range(len(x) - 1):
+        lo, hi = max(a, x[i]), min(b, x[i + 1])
+        if hi <= lo:
+            continue
+        h = x[i + 1] - x[i]
+        # exact integral of cubic Hermite over [lo, hi] via Simpson on sub-steps (cubic -> exact)
+        def f(t):
+            s = (t - x[i]) / h
+            h00, h10 = 2*s**3 - 3*s**2 + 1, s**3 - 2*s**2 + s
+            h01, h11 = -2*s**3 + 3*s**2, s**3 - s**2
+            return h00*y[i] + h10*h*m[i] + h01*y[i+1] + h11*h*m[i+1]
+        total += (hi - lo) / 6 * (f(lo) + 4 * f((lo + hi) / 2) + f(hi))
+    return total
+
+
+def bd_rate(r1, p1, r2, p2):
+    import math
+    l1 = [math.log10(r) for r in r1]; l2 = [math.log10(r) for r in r2]
+    lo, hi = max(min(p1), min(p2)), min(max(p1), max(p2))
+    i1 = _pchip_integral(p1, l1, lo, hi); i2 = _pchip_integral(p2, l2, lo, hi)
+    return (10 ** ((i2 - i1) / (hi - lo)) - 1) * 100
+
+
+def counters(text):
+    """(calls, grad, single calls, single grad, adaptive calls, adaptive grad); split None if not printed"""
+    m = re.search(r"\[DIMD counter\] luma DIMD calls: (\d+), gradient evaluations: (\d+)", text)
+    s = re.search(r"single-line calls: (\d+), gradient evaluations: (\d+); adaptive calls: (\d+), gradient evaluations: (\d+)", text)
+    return (int(m.group(1)), int(m.group(2))) + (tuple(map(int, s.groups())) if s else (None,) * 4)
 
 
 def done(d):
@@ -33,8 +98,8 @@ def run_one(b, q, s):
     os.makedirs(d, exist_ok=True)
     bit, rec, drec = (os.path.join(d, n) for n in ("str.bin", "enc_rec.yuv", "dec_rec.yuv"))
     args = [os.path.join(ENC[b], "EncoderApp.exe")]
-    for c in r1.CFG: args += ["-c", c]
-    args += ["-i", r1.SEQ, "-b", bit, "-o", rec, "-q", str(q), "-fs", str(SEG_IN * s), "-f", str(SEG_IN)]
+    for c in CFG: args += ["-c", c]
+    args += ["-i", SEQ, "-b", bit, "-o", rec, "-q", str(q), "-fs", str(SEG_IN * s), "-f", str(SEG_IN)]
     t0 = time.time()
     with open(os.path.join(d, "enc.log"), "w") as lf:
         if subprocess.call(args, stdout=lf, stderr=subprocess.STDOUT): return b, q, s, "encoder failed"
@@ -66,8 +131,8 @@ def parse(d):
     m = re.search(r"Total Frames \|.*\n\s*(\d+)\s+a\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", enc)
     n = int(m.group(1)); rate, y, u, v = map(float, m.groups()[1:])
     et = float(re.search(r"Total Time:\s+([\d.]+) sec\. \[user\]", enc).group(1))
-    same = r1.md5(os.path.join(d, "enc_rec.yuv")) == r1.md5(os.path.join(d, "dec_rec.yuv")) and not re.search(r"MISMATCH|ERROR", decl, re.I)
-    return dict(n=n, rate=rate, y=y, u=u, v=v, et=et, md5=same, dc=r4.counters(decl))
+    same = md5(os.path.join(d, "enc_rec.yuv")) == md5(os.path.join(d, "dec_rec.yuv")) and not re.search(r"MISMATCH|ERROR", decl, re.I)
+    return dict(n=n, rate=rate, y=y, u=u, v=v, et=et, md5=same, dc=counters(decl))
 
 
 def report():
@@ -86,9 +151,9 @@ def report():
     gm = lambda xs: math.prod(xs) ** (1 / len(xs))
     def bd(src, b, key=None):
         g = (lambda bb, q: src[(bb, q) if key is None else (bb, q, key)])
-        return [r1.bd_rate([g("anchor", q)["rate"] for q in QPS], [g("anchor", q)[c] for q in QPS],
+        return [bd_rate([g("anchor", q)["rate"] for q in QPS], [g("anchor", q)[c] for q in QPS],
                            [g(b, q)["rate"] for q in QPS], [g(b, q)[c] for q in QPS]) for c in "yuv"]
-    L = [f"AI, BasketballPass 416x240, 16 coded frames (input 0, 8, ..., 120), QP {QPS}; anchor, B1, C1, D1 encoded in ONE batch",
+    L = [f"AI, BasketballPass 416x240, 16 coded frames (input 0, 8, ..., 120), QP {QPS}; anchor, B, C, D encoded in ONE batch",
          f"(4 segments x 4 frames, -fs 0/32/64/96 -f 32). DecT: sum over segments, median of interleaved reps. Counters: decoder side, luma DIMD.", "",
          f"{'build':6} {'QP':>3} {'fr':>3} {'kbps':>8} {'Y':>8} {'U':>8} {'V':>8} {'EncT[s]':>8} {'DecT[s]':>7} {'calls':>6} {'grad':>8} "
          f"{'1L calls':>8} {'1L grad':>8} {'ad calls':>8} {'ad grad':>8} MD5"]

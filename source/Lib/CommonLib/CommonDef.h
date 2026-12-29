@@ -872,13 +872,8 @@ static const int DIMD_IDX =                                        99; ///< inde
 static const uint32_t DIMD_SMALL_BLOCK_THR =                       32; ///< maximum area of a block to which 2x2 DIMD edge operator is applied
 #endif 
 #if DIMD_TMPL_SUBSAMPLE
-// Adaptive-HoG templates (non-I slices, and I-slice blocks with area >= 128): positions stay on a grid anchored at the
-// block's top-left sample, so every 4x4 unit keeps the same pattern: steps 2/2 keep 4 of 16 samples, 4/4 keep 1 of 16.
-// Single-line templates (I-slice blocks with area < 128) use STEP_ALONG only, counted from the template start.
-// Steps must divide 4.
+// Single-line templates (I-slice blocks with luma area < 128): step along the template, counted from the template start.
 static const int DIMD_SS_STEP_ALONG =                                2; ///< step along the template (parallel to the block edge)
-static const int DIMD_SS_STEP_DEPTH =                                2; ///< step across the template depth (away from the block edge)
-static const bool DIMD_SS_SCALE_MAX_AMP =                         true; ///< divide the adaptive-HoG early-stop threshold by STEP_ALONG*STEP_DEPTH
 #endif
 #if JVET_AL0108_BVG_DIMD
 static const int BVG_DIMD_IDX =                                   600;

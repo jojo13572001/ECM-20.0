@@ -7,6 +7,21 @@
 | `ecm_bench.py` | 主程式：平行跑 anchor/test 編解碼、收集結果、算 BD-rate |
 | `bdrate.py` | BD-rate 計算（PCHIP，已與 scipy 的 PchipInterpolator 對過，差異 < 1e-12 %；另有 poly 舊式算法） |
 | `bench.example.json` | 設定檔範例 |
+| `make_package.py` | 打包成可以複製到其他 Windows 電腦的部署包（exe、VC++ DLL、cfg、bat、說明） |
+| `package_files/` | 部署包裡的 `bench.json`、`*.bat` 和使用說明 `README.md` |
+
+## 部署到工作站
+
+```powershell
+cd C:\Users\STE\Documents\git\ECM\tools\benchmark
+python make_package.py --out C:\Users\STE\Documents\git\ECM_bench_pkg --zip
+```
+
+- **exe 來源：** 預設取 `build_anchor`、`build_B`、`build_C`、`build_D` 底下的 `exe\`。要換別的組，用 `--bin 名稱=資料夾`，可重複。
+- **怎麼用：** 把產生的 zip 複製到工作站解壓縮，照包裡的 `README.md` 雙擊 `1_check.bat` ~ `4_report.bat`。
+- **可以比多組：** `bench.json` 可以用 `"tests": {"B": {...}, "C": {...}}` 一次列多組 test。anchor 只跑一次，報告會每組各算一份 BD-rate。舊的單一 `"test"` 寫法仍然可以用。
+- **相對路徑：** 路徑可以寫成相對於 `bench.json` 所在的資料夾。`"bin": "bins/B"` 等於同時指定 `enc` 和 `dec`。最上層的 `"cfg_root"` 給所有組共用。
+- **`check` 指令：** 檢查 exe 能不能執行、cfg 和 YUV 在不在。
 
 只需要 Python 3.8 以上，不用裝任何套件。
 

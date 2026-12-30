@@ -1,0 +1,21 @@
+{
+  "seq_dir": "yuv",
+  "out_dir": "results",
+  "cfg_root": "ecm_src/cfg",
+
+  "anchor": {"bin": "bins/anchor"},
+  "tests": {
+    "B": {"bin": "bins/B"},
+    "C": {"bin": "bins/C"},
+    "D": {"bin": "bins/D"}
+  },
+
+  "qps": [22, 27, 32, 37],
+  "slots": 16,
+  "weights": {"A1": 4, "A2": 4, "B": 2, "TGM": 2, "C": 1, "D": 1, "E": 1, "F": 1},
+  "decode": true,
+  "low_priority": true,
+
+  "intra_period": {"20": 32, "24": 32, "30": 32, "50": 64, "60": 64},
+  "per_class": {}
+}

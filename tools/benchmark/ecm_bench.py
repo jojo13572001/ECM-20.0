@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ECM CTC style BD-rate benchmark for Windows (also runs on Linux/macOS).
 
-Runs the anchor and the test EncoderApp/DecoderApp on every selected sequence x QP x
+Runs the anchor and one or more test EncoderApp/DecoderApp builds on every selected sequence x QP x
 configuration, in parallel, then parses bitrate, Y/U/V PSNR, encoding and decoding time
 from the logs and computes BD-rate per sequence, per class and overall.
 
 Only the Python 3.8+ standard library is needed.
 
 Sub-commands
+  check   check executables, cfg and YUV files (run this first on a new machine)
   list    show which YUV files are needed and whether they are found in seq_dir
   run     encode (and decode) everything selected; finished jobs are skipped, so it can resume
   report  parse logs and write results/BD-rate tables
@@ -15,9 +16,9 @@ Sub-commands
 
 Examples (PowerShell)
   python ecm_bench.py list   --config bench.json
-  python ecm_bench.py run    --config bench.json --cfgs RA --classes C,D --frames 33 --jobs 4 --tag quick
+  python ecm_bench.py run    --config bench.json --cfgs RA --classes C,D --frames 33 --slots 4 --tag quick
   python ecm_bench.py report --config bench.json --tag quick
-  python ecm_bench.py all    --config bench.json --cfgs AI,RA,LB --jobs 6
+  python ecm_bench.py all    --config bench.json --cfgs AI,RA,LB --slots 6
 
 See README.md for details.
 """
@@ -30,6 +31,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -115,18 +117,50 @@ def read_cfg(path):
     return vals
 
 
+def _side_conf(cfg, name, s, base):
+    """Fill one side: 'bin' (folder with EncoderApp/DecoderApp) or 'enc'/'dec'; relative paths are
+    taken from the folder of bench.json, so the whole package can be moved anywhere."""
+    s = dict(s)
+    exe = ".exe" if os.name == "nt" else ""
+    if "bin" in s:
+        s.setdefault("enc", os.path.join(s["bin"], "EncoderApp" + exe))
+        s.setdefault("dec", os.path.join(s["bin"], "DecoderApp" + exe))
+    if "cfg_root" not in s and "cfg_root" in cfg:
+        s["cfg_root"] = cfg["cfg_root"]
+    for key in ("enc", "cfg_root"):
+        if key not in s:
+            sys.exit("bench.json: %s needs '%s' (or 'bin')" % (name, key))
+    for key in ("enc", "dec", "cfg_root"):
+        if s.get(key):
+            s[key] = os.path.normpath(os.path.join(base, os.path.expandvars(s[key])))
+    return s
+
+
 def load_config(path):
     with open(path, encoding="utf-8") as fp:
         cfg = json.load(fp)
-    for side in ("anchor", "test"):
-        if side not in cfg:
-            sys.exit("bench.json needs an '%s' section" % side)
-        for key in ("enc", "cfg_root"):
-            if key not in cfg[side]:
-                sys.exit("bench.json: %s.%s is missing" % (side, key))
+    base = os.path.dirname(os.path.abspath(path))
+    if "anchor" not in cfg:
+        sys.exit("bench.json needs an 'anchor' section")
+    tests = cfg.get("tests")
+    if tests is None:
+        if "test" not in cfg:
+            sys.exit("bench.json needs a 'tests' section (or a single 'test')")
+        tests = {"test": cfg["test"]}
+    if "anchor" in tests:
+        sys.exit("bench.json: a test cannot be called 'anchor'")
+    cfg["_sides"] = {"anchor": _side_conf(cfg, "anchor", cfg["anchor"], base)}
+    for name, s in tests.items():
+        cfg["_sides"][name] = _side_conf(cfg, name, s, base)
+    cfg["_tests"] = list(tests)
+    for key in ("seq_dir", "out_dir"):
+        if key in cfg:
+            v = cfg[key] if isinstance(cfg[key], list) else [cfg[key]]
+            v = [os.path.normpath(os.path.join(base, os.path.expandvars(x))) for x in v]
+            cfg[key] = v if isinstance(cfg[key], list) else v[0]
     cfg.setdefault("qps", DEFAULT_QPS)
-    cfg.setdefault("out_dir", "ecm_bench_out")
-    cfg.setdefault("seq_dir", ".")
+    cfg.setdefault("out_dir", os.path.join(base, "results"))
+    cfg.setdefault("seq_dir", base)
     cfg.setdefault("decode", True)
     cfg.setdefault("slots", 4)
     cfg.setdefault("low_priority", True)
@@ -137,7 +171,7 @@ def load_config(path):
 
 
 def seq_cfg_path(conf, side, seqcfg):
-    s = conf[side]
+    s = conf["_sides"][side]
     return os.path.join(s["cfg_root"], s.get("per_sequence_dir", "per-sequence"), seqcfg)
 
 
@@ -229,7 +263,10 @@ def parse_enc_log(path):
             text = fp.read()
     except OSError:
         return None
+    # VTM prints the totals after a "SUMMARY ---" line; ECM-20 prints them under "LayerId 0" only
     m = SUMMARY_RE.search(text)
+    if not m:
+        m = re.search(r"^\s*LayerId\s+0\s*$", text, re.M)
     if not m:
         return None
     lines = text[m.end():].splitlines()
@@ -290,7 +327,7 @@ def job_dir(conf, tag, side, cfgname, name, qp):
 
 
 def build_enc_cmd(conf, side, cfgname, cls, seqcfg, yuv, qp, frames, bin_path, rec_path):
-    s = conf[side]
+    s = conf["_sides"][side]
     root = s["cfg_root"]
     main = os.path.join(root, CONFIGS[cfgname][0])
     cmd = [s["enc"], "-c", main]
@@ -336,11 +373,15 @@ def run_job(conf, slots, job, args):
     t0 = time.time()
     try:
         flags = 0
-        if os.name == "nt" and conf["low_priority"]:
-            flags = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+        nice = []
+        if conf["low_priority"]:
+            if os.name == "nt":
+                flags = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+            elif shutil.which("nice"):
+                nice = ["nice", "-n", "10"]
         rec = os.path.join(d, "rec.yuv") if args.verify else None
         if not enc_done or args.force:
-            cmd = build_enc_cmd(conf, side, cfgname, cls, seqcfg, yuv, qp, args.frames, bin_path, rec)
+            cmd = nice + build_enc_cmd(conf, side, cfgname, cls, seqcfg, yuv, qp, args.frames, bin_path, rec)
             with open(enc_log, "w", encoding="utf-8") as lf:
                 lf.write("# " + subprocess.list2cmdline(cmd) + "\n")
                 lf.flush()
@@ -348,11 +389,11 @@ def run_job(conf, slots, job, args):
             if p.returncode != 0 or parse_enc_log(enc_log) is None:
                 return label, "ENCODE FAILED (exit %d), see %s" % (p.returncode, enc_log), time.time() - t0
         if need_dec:
-            dec = conf[side].get("dec")
+            dec = conf["_sides"][side].get("dec")
             if not dec:
                 return label, "no decoder set for %s" % side, time.time() - t0
             out = os.path.join(d, "dec.yuv") if args.verify else None
-            cmd = [dec, "-b", bin_path] + (["-o", out] if out else [])
+            cmd = nice + [dec, "-b", bin_path] + (["-o", out] if out else [])
             with open(dec_log, "w", encoding="utf-8") as lf:
                 lf.write("# " + subprocess.list2cmdline(cmd) + "\n")
                 lf.flush()
@@ -371,6 +412,53 @@ def run_job(conf, slots, job, args):
         return label, "ok", time.time() - t0
     finally:
         slots.release(w)
+
+
+def side_list(conf, args):
+    if not args.sides:
+        return list(conf["_sides"])
+    sides = [s.strip() for s in args.sides.split(",") if s.strip()]
+    for s in sides:
+        if s not in conf["_sides"]:
+            sys.exit("unknown side '%s' (bench.json has: %s)" % (s, ", ".join(conf["_sides"])))
+    return sides
+
+
+def cmd_check(conf, args):
+    """Check executables, cfg files and YUV files before a long run."""
+    bad = 0
+    for name, s in conf["_sides"].items():
+        for key in ("enc", "dec"):
+            p = s.get(key)
+            ok = bool(p) and os.path.isfile(p)
+            bad += not ok
+            print("%-8s %-4s %-6s %s" % (name, key, "OK" if ok else "MISSING", p))
+        main = os.path.join(s["cfg_root"], CONFIGS["AI"][0])
+        ok = os.path.isfile(main)
+        bad += not ok
+        print("%-8s %-4s %-6s %s" % (name, "cfg", "OK" if ok else "MISSING", s["cfg_root"]))
+    for name, s in conf["_sides"].items():
+        p = s.get("enc")
+        if p and os.path.isfile(p):
+            try:
+                r = subprocess.run([p, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                first = r.stdout.decode("utf-8", "replace").strip().splitlines()
+                line = next((l for l in first if "ECM" in l or "Encoder" in l), first[0] if first else "")
+                print("%-8s runs: %s" % (name, line.strip()[:100]))
+            except Exception as e:  # noqa: BLE001
+                bad += 1
+                print("%-8s CANNOT RUN %s: %s" % (name, p, e))
+                print("         (missing VC++ runtime? install vc_redist.x64.exe, or keep the DLLs next to the exe)")
+    print("seq_dir: %s" % conf["seq_dir"])
+    print("out_dir: %s" % conf["out_dir"])
+    print("slots  : %s (logical CPUs here: %s)" % (args.slots or conf["slots"], os.cpu_count()))
+    print()
+    missing = cmd_list(conf, args)
+    if missing:
+        print("\n%d YUV file(s) MISSING: copy them under seq_dir, or change seq_dir in bench.json" % missing)
+    bad += missing
+    print("\n" + ("check OK" if not bad else "check found %d problem(s)" % bad))
+    return bad
 
 
 def cmd_list(conf, args):
@@ -394,11 +482,12 @@ def cmd_list(conf, args):
             missing += 1
         print("%-4s %-20s %-58s %9.2f  %-10s %s" % (cls, name, sc["InputFile"], gb, ",".join(cfgs), p or "MISSING"))
     print("\n%d sequences, %.1f GB in total, %d missing" % (len(seen), total, missing))
+    return missing
 
 
 def cmd_run(conf, args):
     sel, qps = selected(args, conf)
-    sides = [s.strip() for s in args.sides.split(",")]
+    sides = side_list(conf, args)
     idx = YuvIndex(conf["seq_dir"])
     jobs = []
     for cfgname, cls, name, seqcfg in sel:
@@ -412,7 +501,7 @@ def cmd_run(conf, args):
                 jobs.append((side, cfgname, cls, name, seqcfg, qp, yuv))
     # big jobs first so the slow 4K encodes do not end up last
     jobs.sort(key=lambda j: -int(conf["weights"].get(j[2], DEFAULT_WEIGHT.get(j[2], 1))))
-    print("%d jobs, %d slots, tag '%s'%s" % (len(jobs), conf["slots"], args.tag,
+    print("%d jobs, %d slots, tag '%s'%s" % (len(jobs), int(args.slots or conf["slots"]), args.tag,
                                              (", %d frames" % args.frames) if args.frames else ", full length"))
     slots = WeightedSlots(int(args.slots or conf["slots"]))
     workers = max(1, int(args.slots or conf["slots"]))
@@ -441,7 +530,7 @@ def collect(conf, args):
     sel, qps = selected(args, conf)
     rows = []
     for cfgname, cls, name, seqcfg in sel:
-        for side in ("anchor", "test"):
+        for side in conf["_sides"]:
             for qp in qps:
                 d = job_dir(conf, args.tag, side, cfgname, name, qp)
                 r = parse_enc_log(os.path.join(d, "enc.log"))
@@ -473,65 +562,77 @@ def cmd_report(conf, args):
     for r in rows:
         data.setdefault((r["cfg"], r["seq"], r["side"]), {})[r["qp"]] = r
 
+    cfg_used = [c for c in ["AI", "RA", "LB", "LP"] if any(s[0] == c for s in sel)]
     md = ["# BD-rate report (%s)" % args.tag, "",
-          "Test vs anchor, BD-rate by %s interpolation over QP %s. Negative = bit saving. "
+          "Each test vs anchor, BD-rate by %s interpolation over QP %s. Negative = bit saving. "
           "EncT/DecT = test time / anchor time (sum over the QPs per sequence, geometric mean per class)."
           % (args.method, "/".join(map(str, qps))), ""]
+    overview = ["## Overview", "", "| Test | Config | n | Y | U | V | EncT | DecT |", "|---|---|---:|---:|---:|---:|---:|---:|"]
     summary_csv = []
-    for cfgname in [c for c in ["AI", "RA", "LB", "LP"] if any(s[0] == c for s in sel)]:
-        per_seq = []
-        for c2, cls, name, _ in sel:
-            if c2 != cfgname:
-                continue
-            a = data.get((cfgname, name, "anchor"), {})
-            t = data.get((cfgname, name, "test"), {})
-            ok = all(q in a for q in qps) and all(q in t for q in qps)
-            res = dict(cls=cls, seq=name, complete=ok)
-            if ok:
-                for comp in ("Y", "U", "V"):
-                    try:
-                        res[comp] = bd_rate([a[q]["kbps"] for q in qps], [a[q][comp] for q in qps],
-                                            [t[q]["kbps"] for q in qps], [t[q][comp] for q in qps], args.method)
-                    except ValueError as e:
-                        res[comp] = None
-                        res["note"] = str(e)
-                for key, out in (("enc_s", "EncT"), ("dec_s", "DecT")):
-                    sa = [a[q][key] for q in qps]
-                    st = [t[q][key] for q in qps]
-                    res[out] = (sum(st) / sum(sa)) if all(sa) and all(st) and sum(sa) > 0 else None
-            per_seq.append(res)
-        md += ["## %s" % cfgname, "", "| Class | Sequence | Y | U | V | EncT | DecT |", "|---|---|---:|---:|---:|---:|---:|"]
-        for r in per_seq:
-            if not r["complete"]:
-                md.append("| %s | %s | (incomplete) | | | | |" % (r["cls"], r["seq"]))
-            else:
-                md.append("| %s | %s | %s | %s | %s | %s | %s |" % (r["cls"], r["seq"], fmt(r.get("Y")), fmt(r.get("U")), fmt(r.get("V")),
-                                                                    fmt(r["EncT"] and r["EncT"] * 100, 0), fmt(r["DecT"] and r["DecT"] * 100, 0)))
-            summary_csv.append(dict(cfg=cfgname, cls=r["cls"], seq=r["seq"], Y=r.get("Y"), U=r.get("U"), V=r.get("V"),
-                                    EncT=r.get("EncT"), DecT=r.get("DecT"), complete=r["complete"]))
-        md += ["", "| Class | n | Y | U | V | EncT | DecT |", "|---|---:|---:|---:|---:|---:|---:|"]
-        groups = [(c, [c]) for c in CLASS_ORDER]
-        groups.append(("Overall (%s)" % ",".join(CONFIGS[cfgname][2]), CONFIGS[cfgname][2]))
-        for gname, members in groups:
-            rs = [r for r in per_seq if r["cls"] in members]
-            if not rs:
-                continue
-            done = [r for r in rs if r["complete"] and r.get("Y") is not None]
-            if gname.startswith("Overall") and len(done) < len(rs):
-                md.append("| %s | %d/%d | (incomplete) | | | | |" % (gname, len(done), len(rs)))
-                continue
-            if not done:
-                continue
-            avg = lambda k: sum(r[k] for r in done if r.get(k) is not None) / max(1, len([r for r in done if r.get(k) is not None]))
-            enc = geomean([r["EncT"] for r in done])
-            dec = geomean([r["DecT"] for r in done])
-            md.append("| %s | %d/%d | %s | %s | %s | %s | %s |" % (gname, len(done), len(rs), fmt(avg("Y")), fmt(avg("U")), fmt(avg("V")),
-                                                                   fmt(enc and enc * 100, 0), fmt(dec and dec * 100, 0)))
-            summary_csv.append(dict(cfg=cfgname, cls=gname, seq="", Y=avg("Y"), U=avg("U"), V=avg("V"), EncT=enc, DecT=dec,
-                                    complete=len(done) == len(rs)))
-        md.append("")
-        # paste-ready rows for the JVET template: one row per sequence and QP, columns kbps Y U V EncT DecT
-        for side in ("anchor", "test"):
+    detail = []
+    for test in conf["_tests"]:
+        for cfgname in cfg_used:
+            per_seq = []
+            for c2, cls, name, _ in sel:
+                if c2 != cfgname:
+                    continue
+                a = data.get((cfgname, name, "anchor"), {})
+                t = data.get((cfgname, name, test), {})
+                ok = all(q in a for q in qps) and all(q in t for q in qps)
+                res = dict(cls=cls, seq=name, complete=ok)
+                if ok:
+                    for comp in ("Y", "U", "V"):
+                        try:
+                            res[comp] = bd_rate([a[q]["kbps"] for q in qps], [a[q][comp] for q in qps],
+                                                [t[q]["kbps"] for q in qps], [t[q][comp] for q in qps], args.method)
+                        except ValueError as e:
+                            res[comp] = None
+                            res["note"] = str(e)
+                    for key, out in (("enc_s", "EncT"), ("dec_s", "DecT")):
+                        sa = [a[q][key] for q in qps]
+                        st = [t[q][key] for q in qps]
+                        res[out] = (sum(st) / sum(sa)) if all(sa) and all(st) and sum(sa) > 0 else None
+                per_seq.append(res)
+            detail += ["## %s vs anchor, %s" % (test, cfgname), "",
+                       "| Class | Sequence | Y | U | V | EncT | DecT |", "|---|---|---:|---:|---:|---:|---:|"]
+            for r in per_seq:
+                if not r["complete"]:
+                    detail.append("| %s | %s | (incomplete) | | | | |" % (r["cls"], r["seq"]))
+                else:
+                    detail.append("| %s | %s | %s | %s | %s | %s | %s |" % (r["cls"], r["seq"], fmt(r.get("Y")), fmt(r.get("U")), fmt(r.get("V")),
+                                                                            fmt(r["EncT"] and r["EncT"] * 100, 0), fmt(r["DecT"] and r["DecT"] * 100, 0)))
+                summary_csv.append(dict(test=test, cfg=cfgname, cls=r["cls"], seq=r["seq"], Y=r.get("Y"), U=r.get("U"), V=r.get("V"),
+                                        EncT=r.get("EncT"), DecT=r.get("DecT"), complete=r["complete"]))
+            detail += ["", "| Class | n | Y | U | V | EncT | DecT |", "|---|---:|---:|---:|---:|---:|---:|"]
+            groups = [(c, [c]) for c in CLASS_ORDER]
+            groups.append(("Overall (%s)" % ",".join(CONFIGS[cfgname][2]), CONFIGS[cfgname][2]))
+            present = sorted({r["cls"] for r in per_seq}, key=CLASS_ORDER.index)
+            if any(c not in CONFIGS[cfgname][2] for c in present) or not all(c in present for c in CONFIGS[cfgname][2]):
+                groups.append(("All run (%s)" % ",".join(present), present))
+            for gname, members in groups:
+                rs = [r for r in per_seq if r["cls"] in members]
+                if not rs:
+                    continue
+                done = [r for r in rs if r["complete"] and r.get("Y") is not None]
+                if gname.startswith("Overall") and (len(done) < len(rs) or not all(c in present for c in members)):
+                    detail.append("| %s | %d/%d | (incomplete) | | | | |" % (gname, len(done), len(rs)))
+                    continue
+                if not done:
+                    continue
+                avg = lambda k: sum(r[k] for r in done if r.get(k) is not None) / max(1, len([r for r in done if r.get(k) is not None]))
+                enc = geomean([r["EncT"] for r in done])
+                dec = geomean([r["DecT"] for r in done])
+                line = (len(done), len(rs), fmt(avg("Y")), fmt(avg("U")), fmt(avg("V")), fmt(enc and enc * 100, 0), fmt(dec and dec * 100, 0))
+                detail.append("| %s | %d/%d | %s | %s | %s | %s | %s |" % ((gname,) + line))
+                if gname.startswith("Overall") or gname.startswith("All run"):
+                    overview.append("| %s | %s %s | %d/%d | %s | %s | %s | %s | %s |" % ((test, cfgname, gname) + line))
+                summary_csv.append(dict(test=test, cfg=cfgname, cls=gname, seq="", Y=avg("Y"), U=avg("U"), V=avg("V"), EncT=enc, DecT=dec,
+                                        complete=len(done) == len(rs)))
+            detail.append("")
+    md += overview + [""] + detail
+    # paste-ready rows for the JVET template: one row per sequence and QP, columns kbps Y U V EncT DecT
+    for cfgname in cfg_used:
+        for side in conf["_sides"]:
             with open(os.path.join(rep, "paste_%s_%s.tsv" % (cfgname, side)), "w", newline="") as fp:
                 fp.write("# class\tsequence\tQP\tkbps\tY-PSNR\tU-PSNR\tV-PSNR\tEncT[s]\tDecT[s]\n")
                 for c2, cls, name, _ in sel:
@@ -546,18 +647,18 @@ def cmd_report(conf, args):
                         else:
                             fp.write("%s\t%s\t%d\t\t\t\t\t\t\n" % (cls, name, q))
     with open(os.path.join(rep, "bdrate_summary.csv"), "w", newline="") as fp:
-        w = csv.DictWriter(fp, fieldnames=["cfg", "cls", "seq", "Y", "U", "V", "EncT", "DecT", "complete"])
+        w = csv.DictWriter(fp, fieldnames=["test", "cfg", "cls", "seq", "Y", "U", "V", "EncT", "DecT", "complete"])
         w.writeheader()
         w.writerows(summary_csv)
     with open(os.path.join(rep, "summary.md"), "w", encoding="utf-8") as fp:
         fp.write("\n".join(md) + "\n")
-    print("\n".join(md))
-    print("\nwritten to %s" % rep)
+    print("\n".join(overview))
+    print("\nfull tables: %s" % os.path.join(rep, "summary.md"))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["list", "run", "report", "all"])
+    ap.add_argument("command", choices=["check", "list", "run", "report", "all"])
     ap.add_argument("--config", default="bench.json")
     ap.add_argument("--cfgs", help="AI,RA,LB,LP (default AI,RA,LB)")
     ap.add_argument("--classes", help="e.g. B,C  (default: the CTC classes of each configuration)")
@@ -566,7 +667,7 @@ def main():
     ap.add_argument("--qps", help="override QPs, e.g. 22,27,32,37")
     ap.add_argument("--frames", type=int, help="encode only this many input frames (quick check; not CTC)")
     ap.add_argument("--slots", type=int, help="parallel capacity (overrides bench.json 'slots')")
-    ap.add_argument("--sides", default="anchor,test", help="anchor,test or just one of them")
+    ap.add_argument("--sides", help="which builds to run, e.g. anchor,B (default: anchor and every test in bench.json)")
     ap.add_argument("--tag", default="ctc", help="name of this run; results go to out_dir/<tag>")
     ap.add_argument("--no-decode", action="store_true", help="skip decoding (no DecT)")
     ap.add_argument("--verify", action="store_true", help="write recon + decoded YUV, compare md5, delete them")
@@ -578,7 +679,9 @@ def main():
     if args.frames and args.tag == "ctc":
         args.tag = "quick%d" % args.frames
     conf = load_config(args.config)
-    if args.command == "list":
+    if args.command == "check":
+        sys.exit(1 if cmd_check(conf, args) else 0)
+    elif args.command == "list":
         cmd_list(conf, args)
     elif args.command == "run":
         sys.exit(1 if cmd_run(conf, args) else 0)

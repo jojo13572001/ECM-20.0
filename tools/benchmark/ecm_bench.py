@@ -8,6 +8,8 @@ from the logs and computes BD-rate per sequence, per class and overall.
 Only the Python 3.8+ standard library is needed.
 
 Sub-commands
+  build   build every entry with "src" into bins/<name> (skipped when already built from the same code)
+  bench   check + run + report in one go (what to run comes from "run" in bench.json)
   check   check executables, cfg and YUV files (run this first on a new machine)
   list    show which YUV files are needed and whether they are found in seq_dir
   run     encode (and decode) everything selected; finished jobs are skipped, so it can resume
@@ -117,22 +119,35 @@ def read_cfg(path):
     return vals
 
 
+EXE = ".exe" if os.name == "nt" else ""
+
+
+def _abs(base, p):
+    return os.path.normpath(os.path.join(base, os.path.expandvars(os.path.expanduser(p))))
+
+
 def _side_conf(cfg, name, s, base):
-    """Fill one side: 'bin' (folder with EncoderApp/DecoderApp) or 'enc'/'dec'; relative paths are
-    taken from the folder of bench.json, so the whole package can be moved anywhere."""
+    """One build: either 'src' (an ECM source tree, built by the 'build' command into bins/<name>,
+    with optional 'defines') or 'bin' (a folder with ready EncoderApp/DecoderApp) or 'enc'/'dec'.
+    Relative paths are taken from the folder of bench.json, so the whole package can be moved."""
     s = dict(s)
-    exe = ".exe" if os.name == "nt" else ""
+    if "src" in s:
+        s["src"] = _abs(base, s["src"])
+        s.setdefault("bin", os.path.join(cfg["bins_dir"], name))
+        s.setdefault("cfg_root", os.path.join(s["src"], "cfg"))
+    s["defines"] = [str(d) for d in s.get("defines", [])]
     if "bin" in s:
-        s.setdefault("enc", os.path.join(s["bin"], "EncoderApp" + exe))
-        s.setdefault("dec", os.path.join(s["bin"], "DecoderApp" + exe))
+        s["bin"] = _abs(base, s["bin"])
+        s.setdefault("enc", os.path.join(s["bin"], "EncoderApp" + EXE))
+        s.setdefault("dec", os.path.join(s["bin"], "DecoderApp" + EXE))
     if "cfg_root" not in s and "cfg_root" in cfg:
         s["cfg_root"] = cfg["cfg_root"]
     for key in ("enc", "cfg_root"):
         if key not in s:
-            sys.exit("bench.json: %s needs '%s' (or 'bin')" % (name, key))
+            sys.exit("bench.json: %s needs 'src' or 'bin' (and a cfg_root)" % name)
     for key in ("enc", "dec", "cfg_root"):
         if s.get(key):
-            s[key] = os.path.normpath(os.path.join(base, os.path.expandvars(s[key])))
+            s[key] = _abs(base, s[key])
     return s
 
 
@@ -140,6 +155,10 @@ def load_config(path):
     with open(path, encoding="utf-8") as fp:
         cfg = json.load(fp)
     base = os.path.dirname(os.path.abspath(path))
+    cfg["_base"] = base
+    cfg["bins_dir"] = _abs(base, cfg.get("bins_dir", "bins"))
+    cfg["build_dir"] = _abs(base, cfg.get("build_dir", "build"))
+    cfg.setdefault("run", {})
     if "anchor" not in cfg:
         sys.exit("bench.json needs an 'anchor' section")
     tests = cfg.get("tests")
@@ -156,7 +175,7 @@ def load_config(path):
     for key in ("seq_dir", "out_dir"):
         if key in cfg:
             v = cfg[key] if isinstance(cfg[key], list) else [cfg[key]]
-            v = [os.path.normpath(os.path.join(base, os.path.expandvars(x))) for x in v]
+            v = [_abs(base, x) for x in v]
             cfg[key] = v if isinstance(cfg[key], list) else v[0]
     cfg.setdefault("qps", DEFAULT_QPS)
     cfg.setdefault("out_dir", os.path.join(base, "results"))
@@ -414,6 +433,156 @@ def run_job(conf, slots, job, args):
         slots.release(w)
 
 
+# ----------------------------------------------------------------------------------------
+def src_fingerprint(src):
+    """Hash of the source code (line endings ignored), to tell whether bins/<name> is up to date."""
+    h = hashlib.sha1()
+    files = []
+    for top in ("source", "cmake"):
+        for dp, dns, fns in os.walk(os.path.join(src, top)):
+            dns.sort()
+            files += [os.path.join(dp, f) for f in fns]
+    files.append(os.path.join(src, "CMakeLists.txt"))
+    for f in sorted(files):
+        if not os.path.isfile(f):
+            continue
+        h.update(os.path.relpath(f, src).replace("\\", "/").encode())
+        with open(f, "rb") as fp:
+            h.update(fp.read().replace(b"\r\n", b"\n"))
+    return h.hexdigest()
+
+
+def find_cmake():
+    p = shutil.which("cmake")
+    if p or os.name != "nt":
+        return p
+    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                           "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if os.path.isfile(vswhere):
+        r = subprocess.run([vswhere, "-latest", "-products", "*", "-find",
+                            r"Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"],
+                           stdout=subprocess.PIPE)
+        lines = r.stdout.decode(errors="replace").split()
+        if lines and os.path.isfile(lines[0]):
+            return lines[0]
+    return None
+
+
+def exe_version(path):
+    try:
+        r = subprocess.run([path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
+            if "ECM" in line or "VVCSoftware" in line:
+                return line.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def cmd_build(conf, args):
+    """Build every side that has 'src' into bins/<name>; skip those already built from the same code."""
+    names = side_list(conf, args)
+    todo = [n for n in names if conf["_sides"][n].get("src")]
+    for n in names:
+        if n not in todo:
+            print("[%s] uses ready-made executables in %s" % (n, conf["_sides"][n].get("bin") or conf["_sides"][n]["enc"]))
+    cmake = None
+    jobs = args.slots or os.cpu_count() or 4
+    failed = 0
+    for name in todo:
+        s = conf["_sides"][name]
+        src, out, defines = s["src"], s["bin"], s["defines"]
+        if not os.path.isfile(os.path.join(src, "CMakeLists.txt")):
+            print("[%s] FAILED: %s is not an ECM source folder (no CMakeLists.txt)" % (name, src))
+            failed += 1
+            continue
+        fp = src_fingerprint(src)
+        info_path = os.path.join(out, "BUILD_INFO.json")
+        info = {}
+        if os.path.isfile(info_path):
+            with open(info_path, encoding="utf-8") as f:
+                info = json.load(f)
+        have = all(os.path.isfile(os.path.join(out, a + EXE)) for a in ("EncoderApp", "DecoderApp"))
+        if have and info.get("fingerprint") == fp and info.get("defines") == defines and not args.force:
+            print("[%s] up to date (same source and defines), skipped" % name)
+            continue
+        cmake = cmake or find_cmake()
+        if not cmake:
+            sys.exit("cmake not found. Windows: install Visual Studio (Desktop development with C++) or CMake; "
+                     "Linux: sudo apt install build-essential cmake")
+        bdir = os.path.join(conf["build_dir"], name)
+        # MSVC: ECM builds with warnings as errors and C4723 (possible divide by 0) fires in EncReshape.cpp
+        extra = [str(f) for f in conf.get("cxx_flags", ["/wd4723"] if os.name == "nt" else [])]
+        flags = " ".join(["-D" + d for d in defines] + extra)
+        stamp = os.path.join(bdir, "defines.txt")
+        # a change of source folder, flags or compiler (CC/CXX) needs a fresh cmake configure
+        want = "\n".join([src, flags, os.environ.get("CC", ""), os.environ.get("CXX", "")])
+        if os.path.isdir(bdir) and (not os.path.isfile(stamp) or open(stamp, encoding="utf-8").read() != want):
+            shutil.rmtree(bdir)  # defines or source folder changed: configure from scratch
+        os.makedirs(bdir, exist_ok=True)
+        log = os.path.join(conf["build_dir"], name + ".log")
+        t0 = time.time()
+        print("[%s] building %s  defines: %s" % (name, src, " ".join(defines) or "(none)"), flush=True)
+        # ECM writes its executables into <src>/bin; remove old ones so this build's are the ones we copy
+        for dp, _, fns in os.walk(os.path.join(src, "bin")):
+            for f in fns:
+                if f in ("EncoderApp" + EXE, "DecoderApp" + EXE):
+                    os.remove(os.path.join(dp, f))
+        gen = [str(a) for a in conf.get("cmake_args", ["-A", "x64"] if os.name == "nt" else [])]
+        steps = [[cmake, "-S", src, "-B", bdir, "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_INIT=" + flags] + gen,
+                 [cmake, "--build", bdir, "--config", "Release", "--target", "EncoderApp", "DecoderApp",
+                  "--parallel", str(jobs)]]
+        ok = True
+        with open(log, "w", encoding="utf-8") as lf:
+            for cmd in steps:
+                lf.write("# " + subprocess.list2cmdline(cmd) + "\n")
+                lf.flush()
+                if subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode != 0:
+                    ok = False
+                    break
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(want)
+        found = {}
+        for dp, _, fns in os.walk(os.path.join(src, "bin")):
+            for a in ("EncoderApp", "DecoderApp"):
+                if a + EXE in fns:
+                    found[a] = os.path.join(dp, a + EXE)
+        if not ok or len(found) < 2:
+            failed += 1
+            print("[%s] FAILED, see %s; last lines:" % (name, log))
+            with open(log, encoding="utf-8", errors="replace") as lf:
+                print("".join(lf.readlines()[-15:]))
+            continue
+        os.makedirs(out, exist_ok=True)
+        for a, p in found.items():
+            shutil.copy2(p, os.path.join(out, a + EXE))
+        if os.name == "nt":
+            # ship the VC++ runtime next to the exe, so a machine without vc_redist can run it
+            sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+            for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+                if os.path.isfile(os.path.join(sysdir, dll)):
+                    shutil.copy2(os.path.join(sysdir, dll), out)
+        info = dict(fingerprint=fp, defines=defines, src=src, built=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    version=exe_version(os.path.join(out, "EncoderApp" + EXE)))
+        with open(info_path, "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=1)
+        print("[%s] OK in %.0f s -> %s" % (name, time.time() - t0, out), flush=True)
+    print("build: %d failed" % failed if failed else "build: all OK")
+    return failed
+
+
+def cmd_bench(conf, args):
+    """check + run + report in one go."""
+    if cmd_check(conf, args):
+        print("\nFix the problems above first (bench stops here).")
+        return 1
+    print()
+    failed = cmd_run(conf, args)
+    print()
+    cmd_report(conf, args)
+    return 1 if failed else 0
+
+
 def side_list(conf, args):
     if not args.sides:
         return list(conf["_sides"])
@@ -658,28 +827,42 @@ def cmd_report(conf, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["check", "list", "run", "report", "all"])
+    ap.add_argument("command", choices=["build", "bench", "check", "list", "run", "report", "all"])
     ap.add_argument("--config", default="bench.json")
-    ap.add_argument("--cfgs", help="AI,RA,LB,LP (default AI,RA,LB)")
+    ap.add_argument("--cfgs", help="AI,RA,LB,LP (default: bench.json run.cfgs, else AI,RA,LB)")
     ap.add_argument("--classes", help="e.g. B,C  (default: the CTC classes of each configuration)")
     ap.add_argument("--seqs", help="sequence names, e.g. BQMall,Cactus")
     ap.add_argument("--optional", action="store_true", help="also run the optional classes F and TGM")
     ap.add_argument("--qps", help="override QPs, e.g. 22,27,32,37")
     ap.add_argument("--frames", type=int, help="encode only this many input frames (quick check; not CTC)")
     ap.add_argument("--slots", type=int, help="parallel capacity (overrides bench.json 'slots')")
-    ap.add_argument("--sides", help="which builds to run, e.g. anchor,B (default: anchor and every test in bench.json)")
-    ap.add_argument("--tag", default="ctc", help="name of this run; results go to out_dir/<tag>")
+    ap.add_argument("--sides", help="which builds, e.g. anchor,B (default: anchor and every test in bench.json)")
+    ap.add_argument("--tag", help="name of this run; results go to out_dir/<tag>")
+    ap.add_argument("--smoke", action="store_true", help="quick pipeline test: AI, BasketballPass, 1 frame, tag 'smoke'")
     ap.add_argument("--no-decode", action="store_true", help="skip decoding (no DecT)")
     ap.add_argument("--verify", action="store_true", help="write recon + decoded YUV, compare md5, delete them")
-    ap.add_argument("--force", action="store_true", help="re-run jobs that already have results")
+    ap.add_argument("--force", action="store_true", help="build: rebuild even if up to date; run: re-run finished jobs")
     ap.add_argument("--dry-run", action="store_true", help="print encoder commands only")
     ap.add_argument("--method", default="pchip", choices=["pchip", "poly"])
     ap.add_argument("--time", default="user", choices=["user", "elapsed"], help="which encoder time to report")
     args = ap.parse_args()
-    if args.frames and args.tag == "ctc":
-        args.tag = "quick%d" % args.frames
     conf = load_config(args.config)
-    if args.command == "check":
+    run = conf["run"]
+    if args.smoke:
+        args.cfgs, args.seqs, args.classes, args.frames, args.tag = "AI", "BasketballPass", None, 1, args.tag or "smoke"
+    else:
+        # bench.json "run" gives the defaults; command line options win
+        for key in ("cfgs", "classes", "seqs", "qps", "frames", "tag"):
+            if getattr(args, key) is None and run.get(key) not in (None, ""):
+                v = run[key]
+                setattr(args, key, int(v) if key == "frames" else (",".join(map(str, v)) if isinstance(v, list) else str(v)))
+    if not args.tag:
+        args.tag = "quick%d" % args.frames if args.frames else "ctc"
+    if args.command == "build":
+        sys.exit(1 if cmd_build(conf, args) else 0)
+    elif args.command == "bench":
+        sys.exit(cmd_bench(conf, args))
+    elif args.command == "check":
         sys.exit(1 if cmd_check(conf, args) else 0)
     elif args.command == "list":
         cmd_list(conf, args)

@@ -7,23 +7,36 @@
 | `ecm_bench.py` | 主程式：平行跑 anchor/test 編解碼、收集結果、算 BD-rate |
 | `bdrate.py` | BD-rate 計算（PCHIP，已與 scipy 的 PchipInterpolator 對過，差異 < 1e-12 %；另有 poly 舊式算法） |
 | `bench.example.json` | 設定檔範例 |
-| `make_package.py` | 打包成可以複製到其他 Windows 電腦的部署包（exe、VC++ DLL、cfg、bat、說明） |
-| `package_files/` | 部署包裡的 `bench.json`、`*.bat` 和使用說明 `README.md` |
+| `make_package.py` | 產生部署到工作站用的包（Windows zip 和 Linux tar.gz） |
+| `package_files/` | 部署包裡的 `build`/`bench` 腳本、`bench.json` 範本和使用說明 `README.md` |
+
+## 兩步驟：build，然後 bench
+
+`bench.json` 裡每一組可以寫 `"src"`（ECM 原始碼資料夾）和 `"defines"`，要跑什麼寫在 `"run"` 裡。
+
+```
+python ecm_bench.py build --config bench.json   # 依序編出每一組到 bins/<組名>/；原始碼和 defines 沒變的組會跳過
+python ecm_bench.py bench --config bench.json   # 檢查、編解碼、BD-rate 報告，一次做完
+```
+
+- **要點：** 換實驗時只改 `bench.json`，指令不變。
+- **define 怎麼傳：** 用 `CMAKE_CXX_FLAGS_INIT` 加在 cmake 的預設旗標後面，所以 Windows 和 Linux 寫法一樣；Windows 會自動加 `/wd4723`。
+- **組的寫法：**
+  - 單一的 `"test"` 仍然可以用。
+  - `"bin"` 表示直接用現成的執行檔，不編譯。
 
 ## 部署到工作站
 
 ```powershell
 cd C:\Users\STE\Documents\git\ECM\tools\benchmark
-python make_package.py --out C:\Users\STE\Documents\git\ECM_bench_pkg --zip
+python make_package.py --out C:\Users\STE\Documents\git\ECM_bench --bins-from <已經 build 過的包資料夾>
 ```
 
-- **exe 來源：** 預設取 `build_anchor`、`build_B`、`build_C`、`build_D` 底下的 `exe\`。要換別的組，用 `--bin 名稱=資料夾`，可重複。
-- **怎麼用：** 把產生的 zip 複製到工作站解壓縮，照包裡的 `README.md` 雙擊 `1_check.bat` ~ `4_report.bat`。
-- **可以比多組：** `bench.json` 可以用 `"tests": {"B": {...}, "C": {...}}` 一次列多組 test。anchor 只跑一次，報告會每組各算一份 BD-rate。舊的單一 `"test"` 寫法仍然可以用。
-- **相對路徑：** 路徑可以寫成相對於 `bench.json` 所在的資料夾。`"bin": "bins/B"` 等於同時指定 `enc` 和 `dec`。最上層的 `"cfg_root"` 給所有組共用。
-- **`check` 指令：** 檢查 exe 能不能執行、cfg 和 YUV 在不在。
-
-只需要 Python 3.8 以上，不用裝任何套件。
+- **產生的檔案：**
+  - `ECM_bench_windows.zip`：附編好的 `bins/`，含 VC++ DLL，工作站上 build 會直接跳過。
+  - `ECM_bench_linux.tar.gz`：只有原始碼，在工作站上用 `build.sh` 編譯。
+- **原始碼：** 兩個都帶這個 checkout 已 commit 的 HEAD，放在 `src/ECM/`。
+- **使用方式：** 見包裡的 `README.md`。
 
 ## 有沒有現成的官方工具
 

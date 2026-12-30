@@ -1,21 +1,21 @@
 {
-  "seq_dir": "yuv",
-  "out_dir": "results",
-  "cfg_root": "cfg",
-
-  "anchor": {"bin": "bins/anchor"},
+  "anchor": {"src": "src/ECM"},
   "tests": {
-    "B": {"bin": "bins/B"},
-    "C": {"bin": "bins/C"},
-    "D": {"bin": "bins/D"}
+    "B": {"src": "src/ECM", "defines": ["DIMD_EXP_B_SINGLE_STEP2=1"]},
+    "C": {"src": "src/ECM", "defines": ["DIMD_EXP_C_SINGLE_2X2=1"]},
+    "D": {"src": "src/ECM", "defines": ["DIMD_EXP_D_SINGLE_2X2_STEP2=1"]}
   },
 
-  "qps": [22, 27, 32, 37],
+  "run": {"cfgs": "AI", "classes": "C,D,E", "frames": 17, "tag": "AI_CDE_17f"},
+
+  "seq_dir": "yuv",
+  "out_dir": "results",
   "slots": 16,
+
+  "qps": [22, 27, 32, 37],
   "weights": {"A1": 4, "A2": 4, "B": 2, "TGM": 2, "C": 1, "D": 1, "E": 1, "F": 1},
   "decode": true,
   "low_priority": true,
-
   "intra_period": {"20": 32, "24": 32, "30": 32, "50": 64, "60": 64},
   "per_class": {}
 }
